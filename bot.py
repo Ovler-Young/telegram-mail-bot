@@ -395,8 +395,11 @@ def periodic_task() -> None:
         if emailConf.disabled:
             # logger.debug("email account %s is disabled, skip", email_addr)
             return
+        mailbox = None
+        idx = None
         try:
             def do():
+                nonlocal mailbox, idx
                 logger.debug("[%s] connecting email client", email_addr)
                 client = getEmailClient(emailConf)
                 chat_id, reply_to_message_id = emailConf.chat_id.split(',') if ',' in emailConf.chat_id else (emailConf.chat_id, None)
@@ -517,6 +520,15 @@ def periodic_task() -> None:
         except DeliveryFailed as e:
             emailDB.updateByQuery({'email_addr': email_addr}, {'disabled': True})
             logger.error("[%s] Delivery paused with cursor unchanged. Check Telegram for partial delivery before using /enable_email: %s", email_addr, e, exc_info=True)
+            try:
+                updater.bot.send_message(
+                    chat_id=Conf.OWNER_CHAT_ID,
+                    text=(f"Delivery paused for {email_addr}, mailbox {mailbox}. "
+                          f"Cursor unchanged at {idx - 1}. Check Telegram for partial delivery "
+                          f"before using /enable_email {email_addr}.")
+                )
+            except Exception:
+                logger.warning("[%s] Could not notify owner of paused delivery", email_addr, exc_info=True)
         except Exception as e:
             if re.findall(r'\bEOF\b', str(e)):
                 pass # do not process occasional random network issue
