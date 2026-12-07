@@ -9,7 +9,8 @@ import time
 import dataclasses
 from traceback import format_exc
 from typing import Type
-from multiprocessing.pool import ThreadPool
+from concurrent.futures import Future
+from threading import Thread
 
 import telegramify_markdown
 from telegram import Bot, ParseMode, Update
@@ -324,6 +325,7 @@ def safeSend(sender, content):
         except RetryAfter as e:
             if attempt == 9:
                 raise DeliveryFailed("Telegram flood control retry limit reached") from e
+            logger.warning('Telegram flood control: retry in %s seconds', e.retry_after + 1)
             time.sleep(e.retry_after + 1)
         except Exception as e:
             raise DeliveryFailed("Telegram delivery failed or its outcome is unknown") from e
@@ -371,7 +373,7 @@ PERIODIC_TASK_ERRORS: dict[str, dict[str, list[str]]] = {
     
 }
 PERIODIC_TASK_TICK = 0
-periodicThreadPool = ThreadPool(Conf.POLL_THREADS)
+pendingMailPolls: dict[str, Future] = {}
 def periodic_task() -> None:
     # {
     #     'email_addr': email_addr,
@@ -546,12 +548,29 @@ def periodic_task() -> None:
                 PERIODIC_TASK_ERRORS[email_addr][exceptionStr].append((f'{type(e).__name__}: {str(e)}', format_exc()))
             logger.warning('periodic task error in %s', email_addr, exc_info=True)
     
-    # for emailConfDict in emailDB.getAll():
-    #     handler(emailConfDict)
-    
-    # TODO: Implement timeout control
-    for _ in periodicThreadPool.imap_unordered(handler, emailDB.getAll()):
-        pass
+    for account, future in list(pendingMailPolls.items()):
+        if future.done():
+            try:
+                future.result()
+            except Exception:
+                logger.warning("Poll worker failed for %s", account, exc_info=True)
+            del pendingMailPolls[account]
+
+    for emailConfDict in emailDB.getAll():
+        account = emailConfDict['email_addr']
+        if account in pendingMailPolls or emailConfDict.get('disabled', False):
+            continue
+        future = Future()
+        pendingMailPolls[account] = future
+
+        def run_poll(config=emailConfDict, result=future):
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(handler(config))
+                except BaseException as exc:
+                    result.set_exception(exc)
+
+        Thread(target=run_poll, daemon=True).start()
 
 LAST_ERROR_REPORT_TIME: float | None = None
 LAST_ERROR_REPORT_TICK = 0
