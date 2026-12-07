@@ -313,19 +313,20 @@ def safeSendText(sender, content):
     for text in handle_large_text(content):
         safeSend(sender, text)
 
+class DeliveryFailed(Exception):
+    pass
+
 def safeSend(sender, content):
     from telegram.error import RetryAfter
-    for i in range(10):
+    for attempt in range(10):
         try:
-            sender(content)
-            break
+            return sender(content)
         except RetryAfter as e:
-            retry_after = e.retry_after + 1
-            logger.warning('Telegram flood control: retry after %d seconds (attempt %d)', retry_after, i)
-            time.sleep(retry_after)
-        except Exception:
-            logger.warning('cannot send tg msg (retry %d)\n%s', i, content, exc_info=True)
-            time.sleep(i * 5)
+            if attempt == 9:
+                raise DeliveryFailed("Telegram flood control retry limit reached") from e
+            time.sleep(e.retry_after + 1)
+        except Exception as e:
+            raise DeliveryFailed("Telegram delivery failed or its outcome is unknown") from e
 
 emailClientCache: dict[tuple, EmailClientBase] = {}
 def getEmailClient(emailConf: EmailConf) -> EmailClientBase:
@@ -394,31 +395,6 @@ def periodic_task() -> None:
         if emailConf.disabled:
             # logger.debug("email account %s is disabled, skip", email_addr)
             return
-        # from multiprocessing import get_context, Process, Manager, Queue
-        # ctx = get_context('fork')
-        # def run_with_timeout(fun, *args, **kwargs):
-        #     d = Manager().dict()
-        #     def wrapper():
-        #         d['ret'] = fun(*args, **kwargs)
-        #     p: Process = ctx.Process(target=wrapper, args=args, kwargs=kwargs)
-        #     p.start()
-        #     p.join(request_timeout)
-        #     if p.exitcode != 0:
-        #         raise RuntimeError("Error during executing run_with_timeout, code: %s" % p.exitcode)
-        #     p.kill()
-        #     return d['ret']
-        #     # cannot use Pool because it will pickle lots of things causing error
-        #     # try:
-        #     #     pool = ctx.Pool(1)
-        #     #     fut = pool.apply_async(fun, args=args, kwds=kwargs)
-        #     #     return fut.get(request_timeout)
-        #     # finally:
-        #     #     pool.close()
-        def run_with_timeout(fun, *args, **kwargs):
-            logger.info("running %s with timeout %d", fun.__name__, Conf.REQUEST_TIMEOUT)
-            pool = ThreadPool(1)
-            fut = pool.apply_async(fun, args=args, kwds=kwargs)
-            return fut.get(Conf.REQUEST_TIMEOUT)
         try:
             def do():
                 logger.debug("[%s] connecting email client", email_addr)
@@ -525,19 +501,22 @@ def periodic_task() -> None:
                             for filename, filemime, file_content in emailfiles:
                                 if filemime.startswith('image'):
                                     safeSend(
-                                        lambda text: updater.bot.send_photo(chat_id=chat_id, reply_to_message_id=reply_to_message_id, photo=file_content, filename=filename), # type: ignore[has-type]
+                                        lambda text: updater.bot.send_photo(chat_id=chat_id, reply_to_message_id=reply_to_message_id, photo=file_content, filename=filename, timeout=120), # type: ignore[has-type]
                                         text
                                     )
                                 else:
                                     safeSend(
-                                        lambda text: updater.bot.send_document(chat_id=chat_id, reply_to_message_id=reply_to_message_id, document=file_content, filename=filename), # type: ignore[has-type]
+                                        lambda text: updater.bot.send_document(chat_id=chat_id, reply_to_message_id=reply_to_message_id, document=file_content, filename=filename, timeout=120), # type: ignore[has-type]
                                         text
                                     )
                         else:
                             logger.info(f'{logstr} Not sending intercepted email message: %s', text)
                         emailConf.mailbox_offsets[mailbox] = idx
                         emailDB.updateByQuery({'email_addr': email_addr}, {'mailbox_offsets': emailConf.mailbox_offsets})
-            run_with_timeout(do)
+            do()
+        except DeliveryFailed as e:
+            emailDB.updateByQuery({'email_addr': email_addr}, {'disabled': True})
+            logger.error("[%s] Delivery paused with cursor unchanged. Check Telegram for partial delivery before using /enable_email: %s", email_addr, e, exc_info=True)
         except Exception as e:
             if re.findall(r'\bEOF\b', str(e)):
                 pass # do not process occasional random network issue
